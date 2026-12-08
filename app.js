@@ -217,6 +217,9 @@
   var isImp = function (t) { var v = String(t.priority || ""); return v === "1" || v === "2"; };
   var isUrg = function (t) { return stOf(t) !== "done" && D(t.end) <= today + URG; };
   var prOf = function (t) { var i = isImp(t), u = isUrg(t); return i ? (u ? "1" : "2") : (u ? "3" : "4"); };
+  var sumOf = function (t) { return String(t.todo || t.note || "").trim(); };
+  var DONE_RE = /^【完了報告】/;
+  function doneReported(t) { return (postsBy[t.id] || []).some(function (p) { return DONE_RE.test(String(p.text || "")); }); }
   function postsDone(t) { return (postsBy[t.id] || []).some(function (p) { return p.type === "done"; }); }
   function stOf(t) { var s = t.state || ""; if (ST[s]) return s; if (postsDone(t)) return "done"; return D(t.start) <= today ? "doing" : "todo"; }
   var isAuto = function (t) { return !ST[t.state || ""]; };
@@ -277,13 +280,14 @@
     var s = stOf(t), n = (postsBy[t.id] || []).length;
     return '<div class="tm">' + dueHtml(t) + prFlag(t) + (s === "doing" || s === "hold" ? stPill(s) : "") +
       (n ? '<span class="cm" title="コメント">' + I.cmt + n + "</span>" : "") +
+      (s !== "done" && doneReported(t) ? '<span class="tagb ok">完了報告あり</span>' : "") +
       (hidden[t.id] ? '<span class="tagb">非表示</span>' : "") +
       '<span class="right">' + ownHtml(t) + (compact ? "" : '<span class="proj"># ' + esc(laneName(t.lane)) + "</span>") + "</span></div>";
   }
   function row(t) {
     var s = stOf(t);
     return '<div class="task' + (s === "done" ? " is-done" : "") + (hidden[t.id] ? " is-hid" : "") + '" data-open="' + esc(t.id) + '" tabindex="0" role="button">' + ringHtml(t) +
-      '<div class="tbody"><div class="tt">' + esc(t.title) + "</div>" + (t.note ? '<div class="tn">' + esc(t.note) + "</div>" : "") + metaHtml(t) + "</div></div>";
+      '<div class="tbody"><div class="tt">' + esc(t.title) + "</div>" + (sumOf(t) ? '<div class="tn">' + esc(sumOf(t)) + "</div>" : "") + metaHtml(t) + "</div></div>";
   }
   var byDue = function (a, b) { return D(a.end) - D(b.end) || prOf(a) - prOf(b) || D(a.start) - D(b.start) || (+a.order || 0) - (+b.order || 0); };
   var byPrio = function (a, b) { return prOf(a) - prOf(b) || byDue(a, b); };
@@ -479,7 +483,7 @@
       '<div class="cact"><span class="sub">' + esc(nameOf(S.me.key)) + '（主催）として書き込みます・Shift＋Enterで送信</span><button class="btn pri sm" type="submit">コメント</button></div></form>';
     return '<form class="cform" id="cform"><input id="c-name" type="text" maxlength="20" list="names" placeholder="お名前（必須）" autocomplete="name" value="' + esc(ls("ops_name")) + '" aria-label="お名前">' +
       '<textarea id="c-text" maxlength="1000" rows="3" placeholder="コメントを入力（Shift＋Enterで送信）" aria-label="コメント"></textarea>' +
-      '<div class="cact"><span class="sub">名前とコメントは全員に表示されます・Shift＋Enterで送信</span><button class="btn pri sm" type="submit">コメント</button></div></form>';
+      '<div class="cact"><span class="sub">名前とコメントは全員に表示されます・Shift＋Enterで送信</span><button class="btn sm" type="button" id="c-done">完了を報告</button><button class="btn pri sm" type="submit">コメント</button></div></form>';
   }
   function renderSheet() {
     var t = TM[S.cur]; if (!t) { closeSheets(true); return; }
@@ -499,7 +503,8 @@
     $("taskSheet").innerHTML =
       '<div class="sh-head"><span class="crumb"># ' + esc(laneName(t.lane)) + '</span><button type="button" class="icon" data-close aria-label="閉じる">' + I.x + "</button></div>" +
       '<div class="sh-body"><div class="sh-title">' + ringHtml(t) + '<h2 id="tsTitle">' + esc(t.title) + "</h2></div>" +
-      (t.note ? '<p class="desc">' + esc(t.note) + "</p>" : "") +
+      (t.todo ? '<div class="todo"><span class="todo-h">やること</span><p>' + esc(t.todo) + "</p></div>" : "") +
+      (t.note ? (t.todo ? '<details class="memo"><summary>経緯・メモ</summary><p class="desc">' + esc(t.note) + "</p></details>" : '<p class="desc">' + esc(t.note) + "</p>") : "") +
       '<dl class="props">' +
       "<div><dt>状態</dt><dd>" + stDD + "</dd></div>" +
       "<div><dt>優先度</dt><dd>" + prDD + "</dd></div>" +
@@ -518,8 +523,10 @@
   }
   function openTask(id) { if (!TM[id]) return; S.cur = id; renderSheet(); show("taskSheet"); }
 
-  function sendPost() {
-    var ta = $("c-text"), text = ta ? ta.value.trim() : "", body = { action: "post", task: S.cur, type: "note", text: text };
+  function sendPost(done) {
+    var ta = $("c-text"), text = ta ? ta.value.trim() : "";
+    if (done) text = "【完了報告】" + (text ? " " + text : "");
+    var body = { action: "post", task: S.cur, type: "note", text: text };
     if (!S.isAdmin) {
       var nm = $("c-name").value.trim();
       if (!nm) { say(ERR.need_name); $("c-name").focus(); return; }
@@ -530,7 +537,7 @@
     var tid = S.cur;
     api(body).then(function () {
       if ($("c-text")) $("c-text").value = "";
-      say("コメントしました。"); S.cur = tid; S.sig = ""; return load(false, true);
+      say(done ? "完了を報告しました。日髙さんが確認して完了にします。" : "コメントしました。"); S.cur = tid; S.sig = ""; return load(false, true);
     }).catch(function (er) { [].forEach.call(bs, function (b) { b.disabled = false; }); say(errText(er)); });
   }
 
@@ -606,6 +613,7 @@
   document.addEventListener("click", function (e) {
     var t = e.target;
     var r = t.closest("[data-ring]"); if (r) { e.stopPropagation(); toggleDone(r.dataset.ring); return; }
+    if (t.closest("#c-done")) { e.preventDefault(); sendPost(true); return; }
     var w = t.closest("[data-who]"); if (w) { S.who = w.dataset.who; history.replaceState(null, "", S.who === "all" ? location.pathname + location.search : "#" + encodeURIComponent(S.who)); render(); return; }
     var rp = t.closest("[data-reply]"); if (rp) { openTask(rp.dataset.reply); setTimeout(function () { var ta = $("c-text"); if (ta) { ta.focus(); ta.scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" }); } }, 80); return; }
     var del = t.closest("[data-del]");

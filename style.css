@@ -185,6 +185,12 @@ button.ring:active{transform:scale(.88)}
 .sh-title h2{font-size:19px;line-height:1.45;margin:0;font-weight:700;overflow-wrap:anywhere}
 .sh-title .ring{margin-top:5px}
 .desc{margin:6px 0 0 29px;font-size:14px;color:#444;white-space:pre-wrap;overflow-wrap:anywhere}
+.todo{margin:10px 0 0 29px;padding:10px 12px;border-left:3px solid var(--p1,#d1453b);background:#fafafa;border-radius:4px}
+.todo .todo-h{display:block;font-size:12px;font-weight:700;color:var(--sub);margin-bottom:2px}
+.todo p{margin:0;font-size:15.5px;line-height:1.6;color:#1a1a1a;overflow-wrap:anywhere}
+.memo{margin:8px 0 0 29px}
+.memo summary{cursor:pointer;font-size:13px;color:var(--sub);padding:4px 0}
+.memo .desc{margin:4px 0 0 0}
 .props{margin:18px 0 0;border:1px solid var(--line);border-radius:12px;overflow:hidden}
 .props>div{display:grid;grid-template-columns:4.6em minmax(0,1fr);gap:12px;padding:10px 14px;border-top:1px solid var(--line);font-size:14px;align-items:center}
 .props>div:first-child{border-top:0}
