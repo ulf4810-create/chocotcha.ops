@@ -1,10 +1,14 @@
 /**
- * チョコっちゃ‼フェスタ2027 運営ボード用 API（Google Apps Script） v6
+ * チョコっちゃ‼フェスタ2027 運営ボード用 API（Google Apps Script） v7
  * データ：スプレッドシート「チョコっちゃ‼運営サイト_データ」
  * 閲覧：パスワード不要（URLを知っている人は誰でも見られる）。
  * コメント：誰でも書ける（名前の入力が必須）。管理者はコメントを削除（非表示）できる。
  * 管理：members シートで role が admin の行の pass 列（日髙さんのパスワード）でだけ、
  *       タスクの追加・編集、書き込み、非表示ができる。パスワードはこのコードには書かない。
+ *
+ * LINE連絡（v7）：実行委員会のLINEグループに、LINE公式アカウント（Messaging API）から連絡文を送る。
+ *       送るのは管理モードの「LINEに送る」を押したときだけ。チャネルアクセストークンはシートに置かず、
+ *       Apps Script の「プロジェクトの設定」→「スクリプト プロパティ」に LINE_TOKEN として保存する。
  *
  * コードを貼り替えたら：デプロイ → デプロイを管理 → 鉛筆（編集）→ バージョン「新バージョン」→ デプロイ
  * （URL は変わらない）
@@ -24,7 +28,7 @@ var STATES = { '': 1, todo: 1, doing: 1, hold: 1, done: 1 };
 var SS_ID = '1A-ua2SoD1iGm5jk9CcYlWyCvWYn9zivrOC0eu0aTMHQ';
 
 function doGet() {
-  return json_({ ok: true, service: 'chocotcha-ops', version: 6 });
+  return json_({ ok: true, service: 'chocotcha-ops', version: 7 });
 }
 
 function doPost(e) {
@@ -33,6 +37,11 @@ function doPost(e) {
     req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
   } catch (err) {
     return json_({ ok: false, error: 'bad_request' });
+  }
+  // LINE からの通知（Webhook）。パスワードは付かないので、ここで先に受ける
+  if (Array.isArray(req.events)) {
+    try { lineWebhook_(req.events); } catch (err) {}
+    return json_({ ok: true });
   }
   var me = null;
   var pass = String(req.pass || '').trim();
@@ -61,6 +70,14 @@ function doPost(e) {
         return json_(deletePost_(req.id));
       case 'patchTask':
         return json_(patchTask_(req.task || {}, me));
+      case 'lineInfo':
+        return json_(lineInfo_());
+      case 'lineSetGroup':
+        return json_(lineSetGroup_(req.group));
+      case 'lineSend':
+        return json_(lineSend_(req, me));
+      case 'lineCancel':
+        return json_(lineCancel_(req.id));
       default:
         return json_({ ok: false, error: 'unknown_action' });
     }
@@ -337,4 +354,157 @@ function setConfig_(key, value) {
     if (String(v[i][0]) === key) { sh.getRange(i + 1, 2).setValue(value); return; }
   }
   sh.appendRow([key, value, '']);
+}
+
+
+// ===================== LINE連絡（v7） =====================
+// 送信先のグループは、公式アカウントをグループに招待したときの通知（Webhook）で候補に入り、
+// 管理モードで日髙さんが選んだものだけを使う。
+// line タブ：id・created・by・text・status（draft＝下書き／sent＝送信済み／cancel＝取り消し）・sent_at・note
+var LINE_API = 'https://api.line.me/v2/bot';
+var LINE_MAX = 4000;
+var LINE_HEAD = ['id', 'created', 'by', 'text', 'status', 'sent_at', 'note'];
+
+function lineToken_() {
+  return String(PropertiesService.getScriptProperties().getProperty('LINE_TOKEN') || '').trim();
+}
+
+function lineFetch_(method, path, body) {
+  var token = lineToken_();
+  if (!token) return { code: 0, body: { message: 'no_token' } };
+  var opt = { method: method, muteHttpExceptions: true, headers: { Authorization: 'Bearer ' + token } };
+  if (body) { opt.contentType = 'application/json'; opt.payload = JSON.stringify(body); }
+  var r = UrlFetchApp.fetch(LINE_API + path, opt);
+  var j = {};
+  try { j = JSON.parse(r.getContentText() || '{}'); } catch (e) {}
+  return { code: r.getResponseCode(), body: j };
+}
+
+function lineSheet_() {
+  var sh = sheet_('line');
+  if (!sh) { sh = ss_().insertSheet('line'); sh.appendRow(LINE_HEAD); }
+  return sh;
+}
+
+function propJson_(key, def) {
+  try { return JSON.parse(PropertiesService.getScriptProperties().getProperty(key) || ''); } catch (e) { return def; }
+}
+
+// Webhook：グループに参加した・グループで発言があったときに、そのグループを送信先の候補に入れる。
+// Apps Script では署名ヘッダーを読めないので、LINE に「本当にそのグループにいるか」を問い合わせて確かめる。
+function lineWebhook_(events) {
+  var c = CacheService.getScriptCache();
+  var props = PropertiesService.getScriptProperties();
+  events.slice(0, 5).forEach(function (ev) {
+    var src = ev && ev.source;
+    if (!src || src.type !== 'group' || !/^C[0-9a-f]{32}$/.test(String(src.groupId || ''))) return;
+    var gid = src.groupId;
+    if (ev.type === 'leave') {
+      var cand0 = propJson_('LINE_CANDIDATES', []).filter(function (g) { return g.id !== gid; });
+      props.setProperty('LINE_CANDIDATES', JSON.stringify(cand0));
+      if (props.getProperty('LINE_GROUP') === gid) props.deleteProperty('LINE_GROUP');
+      return;
+    }
+    if (c.get('lg_' + gid)) return; // 同じグループの確認は10分に1回まで
+    c.put('lg_' + gid, '1', 600);
+    var r = lineFetch_('get', '/group/' + gid + '/summary');
+    if (r.code !== 200) return;
+    var cand = propJson_('LINE_CANDIDATES', []).filter(function (g) { return g.id !== gid; });
+    cand.unshift({ id: gid, name: String(r.body.groupName || '').slice(0, 50), at: Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm') });
+    props.setProperty('LINE_CANDIDATES', JSON.stringify(cand.slice(0, 5)));
+  });
+  return { ok: true };
+}
+
+function lineRows_() {
+  var v = lineSheet_().getDataRange().getDisplayValues();
+  var head = v.shift();
+  return v.map(function (r, i) {
+    var o = { row: i + 2 };
+    head.forEach(function (h, j) { o[h] = r[j]; });
+    return o;
+  }).filter(function (o) { return o.id; });
+}
+
+function lineInfo_() {
+  var token = !!lineToken_();
+  var gid = String(PropertiesService.getScriptProperties().getProperty('LINE_GROUP') || '');
+  var cand = propJson_('LINE_CANDIDATES', []);
+  var group = null, quota = null;
+  if (token && gid) {
+    var s = lineFetch_('get', '/group/' + gid + '/summary');
+    var n = lineFetch_('get', '/group/' + gid + '/members/count');
+    group = { name: s.code === 200 ? String(s.body.groupName || '') : '', ok: s.code === 200, count: n.code === 200 ? n.body.count : null };
+  }
+  if (token) {
+    var q = lineFetch_('get', '/message/quota');
+    var u = lineFetch_('get', '/message/quota/consumption');
+    if (q.code === 200) quota = { type: q.body.type, limit: q.body.value, used: u.code === 200 ? u.body.totalUsage : null };
+  }
+  var rows = lineRows_();
+  return {
+    ok: true, token: token, group: group,
+    candidates: cand.map(function (g) { return { id: g.id, name: g.name, at: g.at, current: g.id === gid }; }),
+    quota: quota,
+    drafts: rows.filter(function (r) { return r.status === 'draft'; }).map(function (r) { return { id: r.id, created: r.created, by: r.by, text: r.text }; }),
+    sent: rows.filter(function (r) { return r.status === 'sent'; }).slice(-3).reverse().map(function (r) { return { id: r.id, sent_at: r.sent_at, text: r.text }; })
+  };
+}
+
+function lineSetGroup_(id) {
+  id = String(id || '');
+  var ok = propJson_('LINE_CANDIDATES', []).some(function (g) { return g.id === id; });
+  if (!ok) return { ok: false, error: 'line_bad_group' };
+  PropertiesService.getScriptProperties().setProperty('LINE_GROUP', id);
+  return { ok: true };
+}
+
+// 送る：下書き（id）を送るか、新しい文（text）を送る。画面で直した文があれば text を優先する。
+function lineSend_(req, me) {
+  var gid = String(PropertiesService.getScriptProperties().getProperty('LINE_GROUP') || '');
+  if (!lineToken_()) return { ok: false, error: 'line_no_token' };
+  if (!gid) return { ok: false, error: 'line_no_group' };
+  var text = clean_(req.text, LINE_MAX).replace(/^'/, '');
+  if (!text) return { ok: false, error: 'empty' };
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var sh = lineSheet_();
+    var head = sh.getRange(1, 1, 1, sh.getLastColumn()).getDisplayValues()[0];
+    var col = function (h) { return head.indexOf(h) + 1; };
+    var row = 0;
+    if (req.id) {
+      var hit = lineRows_().filter(function (r) { return r.id === String(req.id); })[0];
+      if (!hit) return { ok: false, error: 'line_bad_draft' };
+      if (hit.status !== 'draft') return { ok: false, error: 'line_already' };
+      row = hit.row;
+    }
+    // 同じ文を続けて送らない（二度押し対策）
+    var c = CacheService.getScriptCache(), key = 'ls_' + Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, text, Utilities.Charset.UTF_8));
+    if (c.get(key)) return { ok: false, error: 'line_already' };
+    var r = lineFetch_('post', '/message/push', { to: gid, messages: [{ type: 'text', text: text }] });
+    if (r.code !== 200) return { ok: false, error: 'line_send_failed', status: r.code, message: String(r.body.message || '') };
+    c.put(key, '1', 600);
+    var at = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm');
+    if (!row) {
+      var id = 'l' + Utilities.getUuid().replace(/-/g, '').slice(0, 10);
+      sh.appendRow(head.map(function (h) { return { id: id, created: at, by: me.key, text: "'" + text, status: 'sent', sent_at: at }[h] || ''; }));
+    } else {
+      sh.getRange(row, col('text')).setValue("'" + text);
+      sh.getRange(row, col('status')).setValue('sent');
+      sh.getRange(row, col('sent_at')).setValue(at);
+    }
+    return { ok: true, at: at };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function lineCancel_(id) {
+  var hit = lineRows_().filter(function (r) { return r.id === String(id || ''); })[0];
+  if (!hit || hit.status !== 'draft') return { ok: false, error: 'line_bad_draft' };
+  var sh = lineSheet_();
+  var head = sh.getRange(1, 1, 1, sh.getLastColumn()).getDisplayValues()[0];
+  sh.getRange(hit.row, head.indexOf('status') + 1).setValue('cancel');
+  return { ok: true };
 }

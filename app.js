@@ -67,15 +67,19 @@
     admin_only: "この操作は管理モードでだけできます。", empty: "コメントを入力してください。", need_name: "お名前を入力してください。",
     bad_name: "その名前は使えません。別の書き方にしてください。", busy: "書き込みが混み合っています。少し時間をおいてください。",
     bad_task: "そのタスクが見つかりません（削除された可能性があります）。", bad_post: "そのコメントが見つかりません。",
+    line_no_token: "LINEのトークンがまだ設定されていません（Apps Scriptのスクリプトプロパティ LINE_TOKEN）。", line_no_group: "送信先のLINEグループがまだ選ばれていません。",
+    line_bad_group: "そのグループは候補にありません。", line_bad_draft: "その下書きが見つかりません（送信済みか取り消し済みです）。",
+    line_already: "この文はさきほど送信済みです。", line_send_failed: "LINEに送れませんでした。",
     unknown_action: "サイト側の更新がまだです（Apps Scriptの再デプロイ待ち）。"
   };
   var errText = function (e) {
+    if (e && e.error === "line_send_failed") return "LINEに送れませんでした（" + (e.status || "") + (e.message ? "：" + e.message : "") + "）。今月の送信上限に達した可能性もあります。";
     if (e && e.error === "admin_only" && !S.isAdmin) return "サイト側の更新がまだのため、保存できませんでした（日髙さんがApps Scriptを更新すると使えます）。";
     return ERR[e && e.error] || "通信できませんでした。少し待ってからもう一度お試しください。";
   };
 
   // ---- sheets（くわしい画面・入力画面）
-  var SHEETS = ["taskSheet", "addForm", "admForm"], lastFocus = null, closeT = 0;
+  var SHEETS = ["taskSheet", "addForm", "admForm", "lineSheet"], lastFocus = null, closeT = 0;
   function show(id, focusSel) {
     clearTimeout(closeT);
     SHEETS.forEach(function (x) { $(x).classList.remove("out"); $(x).classList.toggle("hide", x !== id); });
@@ -168,7 +172,7 @@
   });
   function logout(msg) {
     S.pass = ""; S.isAdmin = false; S.me = null; S.showHid = false; $("showhid").checked = false;
-    if (S.open === "addForm" || S.open === "admForm") closeSheets(true);
+    if (S.open === "addForm" || S.open === "admForm" || S.open === "lineSheet") closeSheets(true);
     if (S.data) { S.data.admin = false; setup(); render(); if (S.open === "taskSheet") renderSheet(); }
     say(msg || "");
   }
@@ -234,7 +238,7 @@
     $("upd").textContent = d.updated || "—";
     $("meName").innerHTML = S.isAdmin && S.me ? av(S.me.key) + esc(nameOf(S.me.key)) + "（管理）" : "";
     $("meName").classList.toggle("hide", !S.isAdmin); $("logout").classList.toggle("hide", !S.isAdmin); $("admOpen").classList.toggle("hide", S.isAdmin);
-    $("addBtn").classList.toggle("hide", !S.isAdmin); $("showhidL").classList.toggle("hide", !S.isAdmin);
+    $("addBtn").classList.toggle("hide", !S.isAdmin); $("lineBtn").classList.toggle("hide", !S.isAdmin); $("showhidL").classList.toggle("hide", !S.isAdmin);
     if (!S.isAdmin) { S.showHid = false; $("showhid").checked = false; }
     $("names").innerHTML = d.members.filter(function (m) { return String(m.post).toUpperCase() === "TRUE"; }).map(function (m) { return '<option value="' + esc(short(m.name)) + '">'; }).join("");
     if (S.isAdmin) {
@@ -559,6 +563,51 @@
     if (!$("a-start").value) { $("a-start").value = ymd(today); $("a-end").value = ymd(today); }
     if (S.who !== "all" && !$("a-title").value) [].forEach.call($("a-owners").querySelectorAll("input"), function (c) { c.checked = c.value === S.who; });
     show("addForm", "#a-title");
+  });
+  // ---- LINE連絡（管理モード）：下書きを確かめて、委員会のLINEグループに送る
+  var LN = null;
+  function lineLoad() {
+    var el = $("lineSheet");
+    el.innerHTML = lineHead() + '<div class="fbody"><p class="sub">読み込んでいます…</p></div>';
+    api({ action: "lineInfo" }).then(function (j) { LN = j; lineRender(); })
+      .catch(function (er) { el.innerHTML = lineHead() + '<div class="fbody"><p class="err">' + esc(er && er.error === "unknown_action" ? "サイト側（Apps Script）をv7に更新すると使えます。" : errText(er)) + "</p></div>"; });
+  }
+  function lineHead() {
+    return '<div class="sh-head"><h2 id="lnHead" class="sh-h2">LINE連絡</h2><button type="button" class="icon" data-close aria-label="閉じる"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button></div>';
+  }
+  function lineRender() {
+    var j = LN, h = [], g = j.group, d = j.drafts[j.drafts.length - 1];
+    if (!j.token) h.push('<p class="note">LINEのトークンがまだ設定されていません。設定手順はClaudeのメモを見てください。</p>');
+    if (g) h.push('<p class="sub">送信先：<b>' + esc(g.name || "（名前を取得できません）") + "</b>" + (g.count != null ? "（" + g.count + "人）" : "") + (g.ok ? "" : '<span class="err">　公式アカウントがグループにいない可能性があります</span>') + "</p>");
+    var others = j.candidates.filter(function (c) { return !c.current; });
+    if (!g && !others.length && j.token) h.push('<p class="note">公式アカウントを委員会のLINEグループに招待すると、ここに送信先の候補が出ます（招待後、グループで何か1つ発言すると確実です）。</p>');
+    if (others.length) h.push('<div class="field"><label>' + (g ? "送信先を変える" : "送信先を選ぶ") + '</label>' + others.map(function (c) { return '<button type="button" class="btn sm" data-lgroup="' + esc(c.id) + '">' + esc(c.name || "名前なし") + "（" + esc(c.at) + "）にする</button>"; }).join(" ") + "</div>");
+    if (j.quota) h.push('<p class="sub">今月の送信：' + (j.quota.used != null ? j.quota.used : "—") + " / " + (j.quota.type === "limited" ? j.quota.limit + "通" : "上限なし") + (g && g.count ? "（1回送ると約" + g.count + "通）" : "") + "</p>");
+    h.push('<div class="field"><label for="ln-text">' + (d ? "下書き（" + esc(d.created) + "・" + esc(nameOf(d.by) || d.by) + "）。直してから送れます" : "送る文") + '</label><textarea id="ln-text" class="inp" rows="12" maxlength="4000">' + esc(d ? d.text : "") + "</textarea></div>");
+    if (j.drafts.length > 1) h.push('<p class="sub">ほかに下書きが' + (j.drafts.length - 1) + "件あります（新しいものから表示しています）。</p>");
+    if (j.sent.length) h.push('<details class="memo"><summary>最近送った連絡（' + j.sent.length + "件）</summary>" + j.sent.map(function (s) { return '<p class="desc"><b>' + esc(s.sent_at) + "</b><br>" + esc(s.text).replace(/\n/g, "<br>") + "</p>"; }).join("") + "</details>");
+    h.push('<p id="ln-err" class="err" role="alert"></p>');
+    var can = j.token && g && g.ok;
+    $("lineSheet").innerHTML = lineHead() + '<div class="fbody">' + h.join("") + '</div><div class="ffoot">' +
+      (d ? '<button type="button" class="btn" data-lcancel="' + esc(d.id) + '">下書きを取り消す</button>' : '<button type="button" class="btn" data-close>閉じる</button>') +
+      '<button type="button" class="btn pri" id="ln-send"' + (can ? "" : " disabled") + ">LINEに送る</button></div>";
+  }
+  function lineSend(btn) {
+    var text = $("ln-text").value.trim(), d = LN.drafts[LN.drafts.length - 1];
+    if (!text) { $("ln-err").textContent = "送る文を入力してください。"; return; }
+    if (btn.dataset.sure !== "1") { btn.dataset.sure = "1"; btn.textContent = "「" + (LN.group.name || "グループ") + "」に送る（もう一度押す）"; return; }
+    btn.disabled = true;
+    api({ action: "lineSend", id: d ? d.id : "", text: text }).then(function (r) { say("LINEに送りました（" + r.at + "）。"); lineLoad(); })
+      .catch(function (er) { btn.disabled = false; btn.dataset.sure = ""; btn.textContent = "LINEに送る"; $("ln-err").textContent = errText(er); });
+  }
+  $("lineBtn").addEventListener("click", function () { show("lineSheet"); lineLoad(); });
+  $("lineSheet").addEventListener("click", function (e) {
+    var t = e.target;
+    if (t.closest("#ln-send")) { lineSend(t.closest("#ln-send")); return; }
+    var gb = t.closest("[data-lgroup]");
+    if (gb) { gb.disabled = true; api({ action: "lineSetGroup", group: gb.dataset.lgroup }).then(function () { say("送信先を設定しました。"); lineLoad(); }).catch(function (er) { gb.disabled = false; $("ln-err").textContent = errText(er); }); return; }
+    var cb = t.closest("[data-lcancel]");
+    if (cb) { if (!window.confirm("この下書きを取り消しますか？（LINEには送られません）")) return; cb.disabled = true; api({ action: "lineCancel", id: cb.dataset.lcancel }).then(function () { say("下書きを取り消しました。"); lineLoad(); }).catch(function (er) { cb.disabled = false; $("ln-err").textContent = errText(er); }); }
   });
   function openEdit(id) {
     var t = TM[id]; if (!t) return;
